@@ -1,9 +1,11 @@
 .git
 .gitignore
 data/
+.venv/
 tests/
 scripts/
 __pycache__/
 *.pyc
 .pytest_cache/
 README.md
+.tasknotes/

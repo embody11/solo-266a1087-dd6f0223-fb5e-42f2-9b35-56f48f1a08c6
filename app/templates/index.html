@@ -41,6 +41,15 @@
   .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  .cmp-card { border-radius: 6px; padding: 10px 12px; font-size: 13px; border: 1px solid var(--line); }
+  .cmp-card.done { background: #dafbe1; border-color: #abdfb5; }
+  .cmp-card.failed { background: #ffebe9; border-color: #f0a3a8; }
+  .cmp-card table { margin-top: 6px; }
+  .cmp-card td { padding: 2px 8px 2px 0; border-bottom: none; white-space: normal; }
+  .cmp-big { font-size: 20px; font-weight: 700; }
+  .cmp-card.done .cmp-big { color: var(--ok); }
+  .cmp-card.failed .cmp-big { color: var(--err); }
+  button:disabled { opacity: .55; cursor: wait; }
 </style>
 </head>
 <body>
@@ -54,6 +63,24 @@
   <section>
     <h2>区状态<span class="hint">本地文件模拟，只从末尾追加</span></h2>
     <div class="zones" id="zones"></div>
+  </section>
+
+  <section id="compactSection">
+    <h2>⑤ 归档日志整理<span class="hint">压缩 journal.jsonl：清除整理开始时已登记片段的旧记录；保留开始时尚未登记片段的写盘记录与开始后新追加的记录；换名切换瞬间仅短暂停写</span></h2>
+    <div class="zones" style="margin-bottom:10px">
+      <div class="zone-card">日志文件<br><b class="mono" id="journalSize">–</b> <span id="journalSizeHuman" style="color:#57606a"></span></div>
+      <div class="zone-card">日志事件<br><b class="mono" id="journalEvents">–</b> 行</div>
+      <div class="zone-card">最近整理<br><span id="compactSummary" style="font-size:13px">尚未整理</span></div>
+    </div>
+    <div class="row">
+      <button class="primary" id="compactBtn" type="button">开始整理归档日志</button>
+      <button id="seedBtn" type="button">生成演示历史（36 片已登记）</button>
+      <label style="font-size:13px; display:flex; gap:6px; align-items:center; cursor:pointer">
+        <input type="checkbox" id="injectFail" style="width:auto"> 故障注入：切换前模拟整理失败
+      </label>
+      <span id="compactLive"></span>
+    </div>
+    <div id="compactResult" style="margin-top:10px"></div>
   </section>
 
   <div class="cols">
@@ -116,14 +143,32 @@ async function api(url, opts) {
   return { status: resp.status, body };
 }
 
-async function refresh() {
-  let st;
-  try { st = await api('/api/state'); } catch (e) { return; }
-  const { zones, receipts, segments } = st.body;
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  const units = ['KB', 'MB', 'GB'];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(2) + ' ' + units[i];
+}
+function fmtClock(ts) {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function renderState(st) {
+  const { zones, receipts, segments, journal, compaction } = st;
 
   $('zones').innerHTML = zones.map(z =>
     `<div class="zone-card"><b>zone${z.zone}</b> · 已追加 <span class="mono">${z.size}</span> 字节<br>
      <span class="mono" style="color:#57606a">${esc(z.path)}</span></div>`).join('');
+
+  if (journal) {
+    $('journalSize').textContent = journal.size;
+    $('journalSizeHuman').textContent = `（${fmtBytes(journal.size)}）`;
+    $('journalEvents').textContent = journal.events;
+  }
+  renderCompaction(compaction);
 
   if (!receipts.length) {
     $('receipts').innerHTML = '<div class="empty">无待处置回执。上传片段后，回执会出现在这里等待处置。</div>';
@@ -163,6 +208,120 @@ async function refresh() {
       </tr>`).join('')}</tbody></table>`;
   }
 }
+
+function renderCompaction(c) {
+  const box = $('compactResult');
+  const live = $('compactLive');
+  const btn = $('compactBtn');
+  const summary = $('compactSummary');
+  if (!c) {
+    summary.textContent = '尚未整理';
+    box.innerHTML = '<div class="empty">尚未执行过日志整理。归档跑久后，已登记片段的旧事件会持续占用 journal.jsonl 空间，可点上方按钮整理。</div>';
+    live.textContent = '';
+    btn.disabled = false;
+    btn.textContent = '开始整理归档日志';
+    return;
+  }
+  if (c.state === 'running') {
+    summary.innerHTML = '<span class="badge b-info">整理中…</span>';
+    btn.disabled = true;
+    btn.textContent = '整理中…';
+    live.innerHTML = `<span class="badge b-info">阶段：${esc(c.phase || 'running')}</span>`;
+    box.innerHTML = '<div class="empty">正在生成新日志：上传、回执处置与下载照常进行；仅在最后的原子切换窗口短暂停止日志追加。</div>';
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = '开始整理归档日志';
+  live.textContent = '';
+  if (c.state === 'done') {
+    summary.innerHTML = `<span class="badge b-ok">已完成</span> 释放 <b class="mono">${c.freed_bytes}</b> B · 停写 <b class="mono">${c.pause_ms}</b> ms · ${fmtClock(c.finished_at)}`;
+    box.innerHTML = `<div class="cmp-card done">
+      <div><span class="cmp-big">释放 ${fmtBytes(c.freed_bytes)}</span>
+           <span style="color:var(--muted)">（实际回收 ${c.freed_bytes} 字节）</span></div>
+      <table>
+        <tr><td>停写时长（切换窗口）</td><td class="mono"><b>${c.pause_ms} ms</b></td></tr>
+        <tr><td>日志体积</td><td class="mono">${c.old_bytes} B → ${c.new_bytes} B（${fmtBytes(c.old_bytes)} → ${fmtBytes(c.new_bytes)}）</td></tr>
+        <tr><td>事件去留</td><td>清除旧记录 <b>${c.removed_events}</b> 行；保留快照记录 <b>${c.kept_events}</b> 行；并入开始后追加 <b>${c.post_start_events}</b> 行</td></tr>
+        <tr><td>完成时间</td><td class="mono">${fmtClock(c.finished_at)}</td></tr>
+      </table>
+      <div style="color:var(--ok); margin-top:4px">新日志已原子切换生效；整理期间的收片与回执记录均已保留，重启后恢复链路不变。</div>
+    </div>`;
+  } else {
+    summary.innerHTML = `<span class="badge b-warn">整理失败</span> ${fmtClock(c.finished_at)}`;
+    box.innerHTML = `<div class="cmp-card failed">
+      <div><span class="cmp-big">整理失败</span></div>
+      <div style="margin-top:4px">原因：${esc(c.error || '未知错误')}</div>
+      <div style="margin-top:4px">原 journal.jsonl 未被替换、字节完好，日志仍可继续追加；排除问题后可再次整理。</div>
+    </div>`;
+  }
+}
+
+async function refresh() {
+  let st;
+  try { st = await api('/api/state'); } catch (e) { return; }
+  renderState(st.body);
+}
+
+let compactPolling = false;
+async function pollCompactionUntilDone() {
+  if (compactPolling) return;
+  compactPolling = true;
+  try {
+    for (let i = 0; i < 125; i++) {  // 最多轮询 ~60s
+      await new Promise(r => setTimeout(r, 480));
+      let st;
+      try { st = await api('/api/state'); } catch (e) { continue; }
+      renderState(st.body);
+      const c = st.body.compaction;
+      if (!c || c.state !== 'running') {
+        if (c && c.state === 'done') {
+          showMsg(`整理完成：实际释放 ${c.freed_bytes} 字节，停写 ${c.pause_ms} ms`, 'ok');
+        } else if (c && c.state === 'failed') {
+          showMsg('整理失败：' + (c.error || '未知错误') + '，旧日志完好可续写', 'err');
+        }
+        break;
+      }
+    }
+  } finally {
+    compactPolling = false;
+    refresh();
+  }
+}
+
+$('compactBtn').addEventListener('click', async () => {
+  const inject = $('injectFail').checked;
+  $('compactBtn').disabled = true;
+  const r = await api('/api/compact', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ inject_failure: inject }),
+  });
+  if (r.status === 409) {
+    showMsg(r.body.message || '已有整理任务在进行', 'warn');
+    $('compactBtn').disabled = false;
+    refresh();
+    return;
+  }
+  if (r.status >= 400) {
+    showMsg(r.body.message || '启动整理失败', 'err');
+    $('compactBtn').disabled = false;
+    return;
+  }
+  showMsg(inject ? '整理已开始（将注入切换前故障）…' : '归档日志整理已开始，期间收片/回执/下载照常', 'ok');
+  pollCompactionUntilDone();
+});
+
+$('seedBtn').addEventListener('click', async () => {
+  const btn = $('seedBtn');
+  btn.disabled = true; btn.textContent = '生成中…';
+  const r = await api('/api/demo/seed', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ count: 36 }),
+  });
+  btn.disabled = false; btn.textContent = '生成演示历史（36 片已登记）';
+  if (r.status >= 400) showMsg(r.body.message || '生成演示历史失败', 'err');
+  else showMsg(r.body.message || '演示历史已生成', 'ok');
+  refresh();
+});
 
 async function act(writeId, action) {
   let r;

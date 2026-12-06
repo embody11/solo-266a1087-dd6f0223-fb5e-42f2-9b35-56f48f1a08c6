@@ -2,11 +2,13 @@
 
 路由：
   GET  /                              联调页
-  GET  /api/state                     区状态 + 待处置回执 + 登记簿
+  GET  /api/state                     区状态 + 待处置回执 + 登记簿 + 日志/整理状态
   POST /api/upload                    选区上传录像片段（multipart）
   POST /api/receipts/<write_id>/deliver  投递回执 -> 登记
   POST /api/receipts/<write_id>/delay    延迟回执（json: {"seconds": N}）
   POST /api/receipts/<write_id>/drop     丢弃回执 -> 待核实
+  POST /api/compact                   整理归档日志（json: {"inject_failure": false}）
+  POST /api/demo/seed                 生成已登记演示历史（json: {"count": 36}）
   GET  /download?camera_id=&segment_no=  凭摄像头编号+片号取回原片
 """
 from __future__ import annotations
@@ -17,7 +19,13 @@ import time
 
 from flask import Flask, Response, jsonify, render_template, request
 
-from .storage import ArchiveStorage, ConflictError, STATUS_REGISTERED
+from .storage import (
+    ArchiveStorage,
+    CompactionBusy,
+    CompactionError,
+    ConflictError,
+    STATUS_REGISTERED,
+)
 
 DEFAULT_DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.getcwd(), "data"))
 
@@ -49,7 +57,67 @@ def create_app(data_dir: str | None = None, sweep_interval: float = 0.3) -> Flas
             "zones": storage.zone_stats(),
             "receipts": [r.as_dict() for r in storage.list_receipts()],
             "segments": [s.as_dict() for s in storage.list_segments()],
+            "journal": storage.journal_info(),
+            "compaction": storage.compaction_status(),
         })
+
+    # ------------------------------------------------------------ 归档日志整理
+    @app.post("/api/compact")
+    def compact_journal():
+        body = request.get_json(silent=True) or {}
+        inject_failure = bool(body.get("inject_failure", False))
+        # 同步模式：直接在请求内完成整理并返回统计（便于脚本/核对）；
+        # 默认异步模式：后台单飞任务 + 前端轮询 /api/state。
+        if body.get("sync"):
+            if storage.compaction_running():
+                return jsonify({
+                    "error": "compaction_busy",
+                    "message": "已有日志整理任务在进行，请等待本次完成",
+                    "compaction": storage.compaction_status(),
+                }), 409
+            try:
+                result = storage.compact_journal(inject_failure=inject_failure)
+            except CompactionError as exc:
+                return jsonify({
+                    "error": "compaction_failed",
+                    "message": str(exc),
+                    "compaction": storage.compaction_status(),
+                }), 500
+            return jsonify({
+                "result": "compacted",
+                "message": "归档日志整理完成",
+                "compaction": result,
+            }), 200
+        try:
+            run = storage.start_compaction(inject_failure=inject_failure)
+        except CompactionBusy as exc:
+            return jsonify({
+                "error": "compaction_busy",
+                "message": "已有日志整理任务在进行，请等待本次完成",
+                "compaction": exc.status,
+            }), 409
+        return jsonify({
+            "result": "compaction_started",
+            "message": "归档日志整理已开始：重写期间上传、回执处置与下载照常，切换时短暂停写",
+            "compaction": run,
+        }), 202
+
+    @app.post("/api/demo/seed")
+    def demo_seed():
+        body = request.get_json(silent=True) or {}
+        try:
+            count = int(body.get("count", 36))
+        except (TypeError, ValueError):
+            return jsonify({"error": "bad_request", "message": "count 须为整数"}), 400
+        if not 1 <= count <= 200:
+            return jsonify({"error": "bad_request", "message": "count 取值 1..200"}), 400
+        summary = storage.seed_demo_history(count=count)
+        return jsonify({
+            "result": "seeded",
+            "message": f"已生成 {summary['count']} 片演示历史并逐笔投递回执登记"
+                       f"（本次新写入 {summary['written']}，幂等跳过 {summary['existed']}）",
+            **summary,
+        }), 200
 
     # ------------------------------------------------------------ 上传
     @app.post("/api/upload")
